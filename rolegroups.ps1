@@ -1,163 +1,147 @@
 <#
 .SYNOPSIS
-Eksporterer alle Microsoft Purview / Compliance RBAC-rollegrupper og medlemmer til en enkel TXT-fil.
+Exports all Microsoft Purview / Compliance RBAC role groups and their members to a
+simple text file.
 
-.BESKRIVELSE
-Dette skriptet:
-- Kobler til Exchange Online og Microsoft Purview (Compliance)
-- Henter alle RBAC-rollegrupper for Microsoft Purview-løsninger
-- Oversetter interne medlems-ID-er til brukernavn / e-post der det er mulig
-- Lager en TXT-fil der hver rollegruppe står på egen linje,
-  og medlemmene står innrykket under
+.DESCRIPTION
+Connects to Exchange Online and the Microsoft Purview (Compliance) endpoint, retrieves
+all RBAC role groups, resolves each member to a display name / email, flags non-user
+members (groups, service principals), and writes a text file with each role group and
+its members indented beneath it. The file name includes the tenant name and a timestamp.
 
-Eksempel på output:
+See README.md for requirements, permissions, example output and troubleshooting.
 
-  Audit Manager
-      Admin
-      Partner Care
-      Admin365
+.PARAMETER DisableWAM
+Disable the WAM broker if interactive sign-in fails with a token/broker error. Must be
+used from a fresh PowerShell session to take effect. See the troubleshooting section in
+README.md.
 
-Filnavnet inneholder tenant-navnet og tidspunktet for kjøringen.
+.EXAMPLE
+.\rolegroups.ps1
+
+.EXAMPLE
+.\rolegroups.ps1 -DisableWAM
+
+.NOTES
+Requires the ExchangeOnlineManagement module (v3.2.0+) and an account that can connect
+to both Exchange Online and the Compliance endpoint.
+
 #>
 
+[CmdletBinding()]
+param(
+    # Disable the WAM broker if interactive sign-in fails with a token/broker error.
+    # Must be used from a fresh PowerShell session to take effect.
+    [switch]$DisableWAM
+)
+
 #------------------------------------------------------------
-# 1 - Sjekk og last inn ExchangeOnlineManagement-modul
+# 1 - Check the ExchangeOnlineManagement module
 #------------------------------------------------------------
 if (-not (Get-Module -ListAvailable -Name ExchangeOnlineManagement)) {
-    Write-Host "Installerer ExchangeOnlineManagement..." -ForegroundColor Yellow
-    Install-Module ExchangeOnlineManagement -Scope CurrentUser -Force -AllowClobber
+    Write-Error @"
+The ExchangeOnlineManagement module is missing. Install it with:
+    Install-Module ExchangeOnlineManagement -Scope CurrentUser
+and run the script again.
+"@
+    return
 }
-
 Import-Module ExchangeOnlineManagement -ErrorAction Stop
 
 #------------------------------------------------------------
-# 2 - Rydd opp eventuelle gamle sesjoner
-#------------------------------------------------------------
-Get-PSSession | Where-Object {
-    $_.ComputerName -like "*outlook*" -or $_.ComputerName -like "*compliance*"
-} | ForEach-Object {
-    Remove-PSSession -Id $_.Id -ErrorAction SilentlyContinue
-}
-
-#------------------------------------------------------------
-# 3 - Koble til tjenester
+# 2 - Connect to services
 #------------------------------------------------------------
 Write-Host ""
-Write-Host "Dette skriptet vil:" -ForegroundColor Cyan
-Write-Host " - Hente alle Microsoft Purview RBAC-rollegrupper" -ForegroundColor Cyan
-Write-Host " - Finne medlemmer i hver rollegruppe" -ForegroundColor Cyan
-Write-Host " - Lage en TXT-fil med rollegruppe + innrykkede medlemmer" -ForegroundColor Cyan
+Write-Host "This script will:" -ForegroundColor Cyan
+Write-Host " - Retrieve all Microsoft Purview RBAC role groups" -ForegroundColor Cyan
+Write-Host " - Resolve the members of each role group" -ForegroundColor Cyan
+Write-Host " - Write a text file with role group + indented members" -ForegroundColor Cyan
 Write-Host ""
 
-Write-Host "Kobler til Exchange Online..." -ForegroundColor Cyan
-Connect-ExchangeOnline -ShowBanner:$false
+Write-Host "Connecting to Exchange Online..." -ForegroundColor Cyan
+$connectArgs = @{}
+if ($DisableWAM) { $connectArgs.DisableWAM = $true }
+Connect-ExchangeOnline -ShowBanner:$false @connectArgs -ErrorAction Stop
 
-Write-Host "Kobler til Microsoft Purview (Compliance)..." -ForegroundColor Cyan
-Connect-IPPSSession | Out-Null
+Write-Host "Connecting to Microsoft Purview (Compliance)..." -ForegroundColor Cyan
+Connect-IPPSSession @connectArgs -ErrorAction Stop | Out-Null
 
-# Finn tenant-navn til bruk i filnavn
+# Determine tenant name for the file name
 $tenantDomain = (Get-AcceptedDomain | Where-Object { $_.IsInitialDomain }).DomainName
 if (-not $tenantDomain) {
     $tenantDomain = (Get-OrganizationConfig).Identity
 }
-
 Write-Host ("Tenant: {0}" -f $tenantDomain) -ForegroundColor Yellow
 
 #------------------------------------------------------------
-# 4 - Hent alle rollegrupper
+# 3 - Retrieve all role groups
 #------------------------------------------------------------
-Write-Host "Henter rollegrupper fra Microsoft Purview..." -ForegroundColor Cyan
+Write-Host "Retrieving role groups from Microsoft Purview..." -ForegroundColor Cyan
 [array]$RoleGroups = Get-RoleGroup -ResultSize Unlimited | Sort-Object DisplayName
 
 #------------------------------------------------------------
-# 5 - Forbered TXT-fil (inkluder tenant-navn)
+# 4 - Prepare the output file (includes tenant name)
 #------------------------------------------------------------
-$timestamp = Get-Date -Format "yyyyMMdd_HHmmss"
-$tenantSafe = ($tenantDomain -replace '[\\/:*?\"<>|]', '_')
+$timestamp  = Get-Date -Format "yyyyMMdd_HHmmss"
+$tenantSafe = ($tenantDomain -replace '[\\/:*?"<>|]', '_')
+$outFile    = ".\Purview_RoleGroups_and_Members_{0}_{1}.txt" -f $tenantSafe, $timestamp
 
-$outFile = ".\Purview_RoleGroups_and_Members_{0}_{1}.txt" -f $tenantSafe, $timestamp
-if (Test-Path $outFile) { Remove-Item $outFile }
-
-Write-Host ("Skriver resultat til fil: {0}" -f $outFile) -ForegroundColor Cyan
+Write-Host ("Writing results to: {0}" -f $outFile) -ForegroundColor Cyan
 Write-Host ""
 
 #------------------------------------------------------------
-# 6 - Loop gjennom rollegrupper og skriv TXT-output
+# 5 - Loop through role groups and write the output
 #------------------------------------------------------------
 foreach ($RoleGroup in $RoleGroups) {
     $rgName = $RoleGroup.DisplayName
-    Write-Host ("Behandler: {0}" -f $rgName) -ForegroundColor Green
-
-    $Members = @()
-    if ($RoleGroup.Members) {
-        $Members = @($RoleGroup.Members)
-    }
+    Write-Host ("Processing: {0}" -f $rgName) -ForegroundColor Green
 
     Add-Content -Path $outFile -Value $rgName
 
-    if (-not $Members -or $Members.Count -eq 0) {
-        Add-Content -Path $outFile -Value "    (ingen medlemmer)"
+    # Resolve members with the idiomatic cmdlet instead of parsing raw identities
+    $Members = @()
+    try {
+        $Members = @(Get-RoleGroupMember -Identity $rgName -ResultSize Unlimited -ErrorAction Stop)
+    }
+    catch {
+        Add-Content -Path $outFile -Value ("    (could not read members: {0})" -f $_.Exception.Message)
+        Add-Content -Path $outFile -Value ""
+        continue
+    }
+
+    if ($Members.Count -eq 0) {
+        Add-Content -Path $outFile -Value "    (no members)"
         Add-Content -Path $outFile -Value ""
         continue
     }
 
     foreach ($Member in $Members) {
-        $display = $null
-        $guid = $null
+        $name  = if ($Member.DisplayName) { $Member.DisplayName } elseif ($Member.Name) { $Member.Name } else { "$Member" }
+        $email = $Member.PrimarySmtpAddress
+        $type  = if ($Member.RecipientTypeDetails) { $Member.RecipientTypeDetails } else { $Member.RecipientType }
 
-        if ($Member -match "onmicrosoft\.com/(.+)$") {
-            $guid = $Matches[1]
-        } elseif ($Member -match ".+/(.+)$") {
-            $guid = $Matches[1]
+        $line = if ($email) { "{0} <{1}>" -f $name, $email } else { $name }
+
+        # Flag anything that is not a regular user mailbox (groups, service principals, etc.)
+        if ($type -and $type -notin @('UserMailbox','User')) {
+            $line = "{0}  [{1}]" -f $line, $type
         }
 
-        if ($guid) {
-            $mbx = $null
-            $usr = $null
-            try { $mbx = Get-ExoMailbox -Identity $guid -ErrorAction SilentlyContinue } catch {}
-            if (-not $mbx) {
-                try { $usr = Get-User -Identity $guid -ErrorAction SilentlyContinue } catch {}
-            }
-
-            if ($mbx) {
-                if ($mbx.PrimarySmtpAddress) {
-                    $display = "{0} <{1}>" -f $mbx.DisplayName, $mbx.PrimarySmtpAddress
-                } else {
-                    $display = $mbx.DisplayName
-                }
-            } elseif ($usr) {
-                if ($usr.PrimarySmtpAddress) {
-                    $display = "{0} <{1}>" -f $usr.DisplayName, $usr.PrimarySmtpAddress
-                } else {
-                    $display = $usr.DisplayName
-                }
-            }
-        }
-
-        if (-not $display) {
-            $display = $Member
-        }
-
-        Add-Content -Path $outFile -Value ("    " + $display)
+        Add-Content -Path $outFile -Value ("    " + $line)
     }
 
     Add-Content -Path $outFile -Value ""
 }
 
 #------------------------------------------------------------
-# 7 - Oppsummering
+# 6 - Summary
 #------------------------------------------------------------
 Write-Host ""
-Write-Host "Ferdig! Rollegrupper og medlemmer er eksportert til:" -ForegroundColor Green
+Write-Host "Done. Role groups and members exported to:" -ForegroundColor Green
 Write-Host $outFile -ForegroundColor Green
 
 #------------------------------------------------------------
-# 8 - Koble fra
+# 7 - Disconnect
 #------------------------------------------------------------
 try { Disconnect-ExchangeOnline -Confirm:$false -ErrorAction SilentlyContinue } catch {}
-try {
-    Get-PSSession | Where-Object { $_.ComputerName -like "*compliance*" } |
-        Remove-PSSession -ErrorAction SilentlyContinue
-} catch {}
-
-Write-Host "Alle sesjoner lukket. Scriptet er ferdig." -ForegroundColor Cyan
+Write-Host "Sessions closed. Script finished." -ForegroundColor Cyan
